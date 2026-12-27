@@ -12,9 +12,9 @@ import aiohttp
 import aiofiles
 import sqlite3
 import logging
-import time
 import json
 import threading
+import ipaddress
 from datetime import datetime, timezone
 from urllib.parse import urlparse, urljoin, urldefrag
 from bs4 import BeautifulSoup
@@ -28,7 +28,7 @@ from flask import Flask
 
 # ==================== CONFIG ====================
 OWNER_NAME = "Devansh"
-OWNER_IDS = [8917593178]
+OWNER_IDS = [8917593178]  # sirf /blocksite aur /unblocksite ke liye
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 
 MAX_ZIP_SIZE_BYTES = 45 * 1024 * 1024
@@ -36,11 +36,13 @@ MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
 DOWNLOAD_TIMEOUT = 60
 MAX_CONCURRENT_EXTRACTIONS = 3
 MAX_EXTRA_PAGES = 5
+MAX_ASSETS = 200
 DB_FILE = "bot_database.db"
 FLASK_PORT = int(os.environ.get("PORT", 10000))
 
 extraction_semaphore = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTIONS)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # token logs mein na aaye
 logger = logging.getLogger("devansh_extractor")
 
 def get_db():
@@ -126,8 +128,17 @@ async def is_site_blocked(url: str):
             return True, reason
     return False, None
 
+class SafeConnector(aiohttp.TCPConnector):
+    """Private/internal addresses ko block karta hai."""
+    async def _resolve_host(self, *args, **kwargs):
+        infos = await super()._resolve_host(*args, **kwargs)
+        for i in infos:
+            if not ipaddress.ip_address(i["host"]).is_global:
+                raise OSError("Private address blocked")
+        return infos
+
 async def fetch_capped(session, url, headers, max_bytes=MAX_FILE_SIZE_BYTES):
-    async with session.get(url, headers=headers, timeout=DOWNLOAD_TIMEOUT) as resp:
+    async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT)) as resp:
         resp.raise_for_status()
         chunks, total = [], 0
         async for chunk in resp.content.iter_chunked(65536):
@@ -135,7 +146,7 @@ async def fetch_capped(session, url, headers, max_bytes=MAX_FILE_SIZE_BYTES):
             if total > max_bytes:
                 raise ValueError(f"File exceeds {max_bytes // 1024} KB limit")
             chunks.append(chunk)
-        return b"".join(chunks), resp.headers.get("Content-Type", ""), resp.get_encoding()
+        return b"".join(chunks), resp.headers.get("Content-Type", ""), resp.charset or "utf-8"
 
 def rewrite_css(css_text: str, css_url: str, base_url: str):
     assets, imports = set(), set()
@@ -179,7 +190,7 @@ async def process_url(url: str, workdir: str, progress_cb=None):
         "pages": [], "css": [], "js": [], "assets": [], "metadata": [], "extra": []
     }
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(connector=SafeConnector()) as session:
         if progress_cb:
             await progress_cb("Fetching HTML...", 0.05)
 
@@ -194,7 +205,7 @@ async def process_url(url: str, workdir: str, progress_cb=None):
 
         for link in soup.find_all("link", href=True):
             rel = " ".join(link.get("rel", [])).lower()
-            abs_u = normalize_url(link["href"], base_url)
+            abs_u = normalize_url(link["href"], url)
             if not abs_u or is_data_url(abs_u):
                 continue
             if "stylesheet" in rel:
@@ -203,7 +214,7 @@ async def process_url(url: str, workdir: str, progress_cb=None):
                 asset_urls.add(abs_u)
 
         for sc in soup.find_all("script", src=True):
-            abs_u = normalize_url(sc["src"], base_url)
+            abs_u = normalize_url(sc["src"], url)
             if abs_u and not is_data_url(abs_u):
                 js_urls.append((sc, abs_u))
 
@@ -213,22 +224,22 @@ async def process_url(url: str, workdir: str, progress_cb=None):
             ("audio", "src"), ("iframe", "src"), ("embed", "src"), ("object", "data")
         ]:
             for t in soup.find_all(tag_name):
-                abs_u = normalize_url(t.get(attr), base_url)
+                abs_u = normalize_url(t.get(attr), url)
                 if abs_u and not is_data_url(abs_u):
                     asset_urls.add(abs_u)
 
         for t in soup.find_all(attrs={"srcset": True}):
             for part in t["srcset"].split(","):
-                abs_u = normalize_url(part.strip().split(" ")[0], base_url)
+                abs_u = normalize_url(part.strip().split(" ")[0], url)
                 if abs_u and not is_data_url(abs_u):
                     asset_urls.add(abs_u)
 
         for t in soup.find_all(style=True):
-            _, u_set, _ = rewrite_css(t["style"], base_url, base_url)
+            _, u_set, _ = rewrite_css(t["style"], url, base_url)
             asset_urls.update(u_set)
 
         for a in soup.find_all("a", href=True):
-            abs_u = normalize_url(a["href"], base_url)
+            abs_u = normalize_url(a["href"], url)
             if abs_u and is_same_domain(abs_u, base_domain) and abs_u not in page_urls and abs_u != url:
                 page_urls.append(abs_u)
                 if len(page_urls) >= MAX_EXTRA_PAGES:
@@ -252,7 +263,7 @@ async def process_url(url: str, workdir: str, progress_cb=None):
             manifest["metadata"].append(rel)
 
         seen_css, css_idx = set(), 0
-        while css_queue:
+        while css_queue and css_idx < 50:
             link_tag, css_url = css_queue.pop(0)
             if css_url in seen_css:
                 continue
@@ -287,7 +298,7 @@ async def process_url(url: str, workdir: str, progress_cb=None):
             except Exception:
                 pass
 
-        for idx, (sc, js_url) in enumerate(js_urls, start=1):
+        for idx, (sc, js_url) in enumerate(js_urls[:100], start=1):
             if progress_cb:
                 await progress_cb(f"JS {idx}/{len(js_urls)}...", 0.45)
             try:
@@ -311,12 +322,16 @@ async def process_url(url: str, workdir: str, progress_cb=None):
             except Exception:
                 pass
 
-        asset_list = list(asset_urls)
+        asset_list = list(asset_urls)[:MAX_ASSETS]
+        total_bytes = 0
         for i, a_url in enumerate(asset_list, start=1):
             if progress_cb and i % 5 == 0:
                 await progress_cb(f"Assets {i}/{len(asset_list)}...", 0.5 + 0.35 * (i / max(1, len(asset_list))))
             try:
                 b, ctype, _ = await fetch_capped(session, a_url, headers)
+                total_bytes += len(b)
+                if total_bytes > 100 * 1024 * 1024:
+                    break
                 folder = classify_asset_folder(a_url, ctype)
                 base_n = safe_filename(os.path.basename(urlparse(a_url).path) or "asset.bin")
                 rel = f"{folder}/{i}_{base_n}"
@@ -328,7 +343,7 @@ async def process_url(url: str, workdir: str, progress_cb=None):
                 pass
 
         for tag in soup.find_all(src=True):
-            abs_u = normalize_url(tag["src"], base_url)
+            abs_u = normalize_url(tag["src"], url)
             if abs_u in downloaded:
                 tag["src"] = "../" + downloaded[abs_u]
 
@@ -379,8 +394,6 @@ def run_flask():
     flask_app.run(host="0.0.0.0", port=FLASK_PORT)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update.effective_user.id):
-        return
     await update.message.reply_text(
         f"<b>{html.escape(OWNER_NAME)} Extractor Ready.</b> Koi bhi URL bhejo.",
         parse_mode=ParseMode.HTML
@@ -408,7 +421,7 @@ async def unblocksite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
-    if not msg or not msg.text or msg.text.startswith("/") or not is_owner(update.effective_user.id):
+    if not msg or not msg.text or msg.text.startswith("/"):
         return
     m = re.search(r'https?://[^\s]+|www\.[^\s]+', msg.text.strip())
     if not m:
@@ -434,20 +447,19 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    if not is_owner(query.from_user.id):
-        return
     if query.data == "cancel":
         await query.edit_message_text("Cancelled.")
         return
     if not query.data.startswith("ext_"):
         return
-    url = context.bot_data.get("pending_urls", {}).get(query.data[4:])
+    url = context.bot_data.get("pending_urls", {}).pop(query.data[4:], None)
     if not url:
         await query.edit_message_text("Expired.")
         return
 
+    await query.edit_message_text("Queue mein hai...")
     async with extraction_semaphore:
-        workdir = f"website_{safe_filename(urlparse(url).netloc)}_{int(time.time())}"
+        workdir = f"website_{safe_filename(urlparse(url).netloc)}_{uuid.uuid4().hex[:8]}"
         zip_path = None
 
         async def progress(status, frac):
@@ -476,16 +488,18 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.message.reply_document(
                     document=f,
                     filename=os.path.basename(zip_path),
-                    caption=f"{OWNER_NAME} | {url}"
+                    caption=f"{OWNER_NAME} | {url}"[:1024],
+                    write_timeout=120
                 )
         except Exception as e:
             logger.error(f"Extraction failed for {url}: {e}")
             await query.edit_message_text(f"Failed: <code>{html.escape(str(e)[:200])}</code>", parse_mode=ParseMode.HTML)
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
-            if zip_path and os.path.exists(zip_path):
+            zip_file = f"{workdir}.zip"
+            if os.path.exists(zip_file):
                 try:
-                    os.remove(zip_path)
+                    os.remove(zip_file)
                 except Exception:
                     pass
 
@@ -493,7 +507,7 @@ def main():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN environment variable set karo.")
     threading.Thread(target=run_flask, daemon=True).start()
-    app_bot = Application.builder().token(BOT_TOKEN).build()
+    app_bot = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app_bot.add_handler(CommandHandler("start", start))
     app_bot.add_handler(CommandHandler("blocksite", blocksite_cmd))
     app_bot.add_handler(CommandHandler("unblocksite", unblocksite_cmd))
