@@ -1,1 +1,5 @@
-g
+python-telegram-bot>=21.0
+aiohttp>=3.9.0
+aiofiles>=23.2.0
+beautifulsoup4>=4.12.0
+flask>=3.0.0
