@@ -20,7 +20,7 @@ import mimetypes
 from datetime import datetime, timezone
 from urllib.parse import urlparse, urljoin, urldefrag
 from bs4 import BeautifulSoup
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import RetryAfter
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, filters,
@@ -474,17 +474,10 @@ async def delete_later(zips, token):
     if path and os.path.exists(path):
         os.remove(path)
 
-async def send_batch(message, batch):
+async def send_one(message, name, data):
     for attempt in range(5):
         try:
-            if len(batch) == 1:
-                name, data = batch[0]
-                await message.reply_document(document=data, filename=name, write_timeout=120)
-            else:
-                await message.reply_media_group(
-                    media=[InputMediaDocument(media=data, filename=name) for name, data in batch],
-                    write_timeout=120
-                )
+            await message.reply_document(document=data, filename=name, write_timeout=120, read_timeout=60)
             return
         except RetryAfter as e:
             if attempt == 4:
@@ -504,18 +497,17 @@ async def send_files(message, context, token, start_at):
     try:
         names = chat_files(zip_path)
         chunk = names[start_at:start_at + FILES_PER_CLICK]
-        batch, size = [], 0
+        failed = []
         with zipfile.ZipFile(zip_path) as zf:
             for name in chunk:
-                data = zf.read(name)
-                if batch and (len(batch) == 10 or size + len(data) > 40 * 1024 * 1024):
-                    await send_batch(message, batch)
-                    await asyncio.sleep(3)
-                    batch, size = [], 0
-                batch.append((chat_name(name), data))
-                size += len(data)
-        if batch:
-            await send_batch(message, batch)
+                try:
+                    await send_one(message, chat_name(name), zf.read(name))
+                except Exception as e:
+                    logger.error(f"Could not send {name}: {e}")
+                    failed.append(f"{chat_name(name)}: {str(e)[:80]}")
+                await asyncio.sleep(1)
+        if failed:
+            await message.reply_text(f"{len(failed)} files nahi gayi:\n" + "\n".join(failed[:10]))
         next_at = start_at + len(chunk)
         if next_at < len(names):
             await message.reply_text(
@@ -525,7 +517,7 @@ async def send_files(message, context, token, start_at):
                 ]])
             )
         else:
-            await message.reply_text(f"Saari {len(names)} files aa gayi. Website dekhne ke liye page.html ko Chrome mein kholo.")
+            await message.reply_text(f"Ho gaya ({len(names) - len(failed)} files). Website dekhne ke liye page.html ko Chrome mein kholo.")
     except Exception as e:
         logger.error(f"Sending files failed: {e}")
         await message.reply_text(f"Files bhejne mein error: {str(e)[:150]}")
