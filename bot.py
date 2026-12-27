@@ -1,1 +1,505 @@
-f
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import os
+import re
+import uuid
+import html
+import shutil
+import zipfile
+import asyncio
+import aiohttp
+import aiofiles
+import sqlite3
+import logging
+import time
+import json
+import threading
+from datetime import datetime, timezone
+from urllib.parse import urlparse, urljoin, urldefrag
+from bs4 import BeautifulSoup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler, filters,
+    CallbackQueryHandler, ContextTypes
+)
+from telegram.constants import ParseMode, ChatAction
+from flask import Flask
+
+# ==================== CONFIG ====================
+OWNER_NAME = "Devansh"
+OWNER_IDS = [8917593178]
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+
+MAX_ZIP_SIZE_BYTES = 45 * 1024 * 1024
+MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
+DOWNLOAD_TIMEOUT = 60
+MAX_CONCURRENT_EXTRACTIONS = 3
+MAX_EXTRA_PAGES = 5
+DB_FILE = "bot_database.db"
+FLASK_PORT = int(os.environ.get("PORT", 10000))
+
+extraction_semaphore = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTIONS)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logger = logging.getLogger("devansh_extractor")
+
+def get_db():
+    conn = sqlite3.connect(DB_FILE, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    return conn
+
+def init_db():
+    conn = get_db()
+    conn.execute("""CREATE TABLE IF NOT EXISTS owner_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        url TEXT,
+        size_bytes INTEGER,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS blocked_sites (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        url_pattern TEXT UNIQUE,
+        reason TEXT,
+        added_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    conn.commit()
+    conn.close()
+
+init_db()
+
+def is_owner(uid: int) -> bool:
+    return uid in OWNER_IDS
+
+def safe_filename(s: str) -> str:
+    return re.sub(r'[^A-Za-z0-9._-]', '_', s)[:140] or "file"
+
+def is_data_url(u: str) -> bool:
+    return u.strip().lower().startswith("data:")
+
+def normalize_url(href: str, base_url: str):
+    if not href:
+        return None
+    href = href.strip()
+    if is_data_url(href):
+        return href
+    if href.startswith("//"):
+        href = "https:" + href
+    try:
+        abs_u, _ = urldefrag(urljoin(base_url, href))
+        return abs_u
+    except Exception:
+        return None
+
+def is_same_domain(u: str, domain: str) -> bool:
+    try:
+        netloc = urlparse(u).netloc.lower()
+        return bool(netloc) and (netloc == domain.lower() or netloc.endswith("." + domain.lower()))
+    except Exception:
+        return False
+
+def classify_asset_folder(u: str, ctype: str = "") -> str:
+    ext = os.path.splitext(urlparse(u).path)[1].lower()
+    ct = (ctype or "").lower()
+    if ext in {".woff", ".woff2", ".ttf", ".otf", ".eot"} or "font" in ct:
+        return "assets/fonts"
+    if ext == ".svg" or "image/svg" in ct:
+        return "assets/svg"
+    if ext == ".ico" or "icon" in u.lower():
+        return "assets/icons"
+    if ext in {".mp4", ".webm", ".ogg", ".mp3", ".wav", ".m3u8"} or "video/" in ct or "audio/" in ct:
+        return "assets/media"
+    if ext in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"} or "image/" in ct:
+        return "assets/images"
+    return "assets/other"
+
+def progress_bar(frac: float, length: int = 10) -> str:
+    frac = max(0.0, min(1.0, frac))
+    return "█" * int(frac * length) + "░" * (length - int(frac * length))
+
+async def is_site_blocked(url: str):
+    conn = get_db()
+    rows = conn.execute("SELECT url_pattern, reason FROM blocked_sites").fetchall()
+    conn.close()
+    for pattern, reason in rows:
+        if pattern.lower() in url.lower():
+            return True, reason
+    return False, None
+
+async def fetch_capped(session, url, headers, max_bytes=MAX_FILE_SIZE_BYTES):
+    async with session.get(url, headers=headers, timeout=DOWNLOAD_TIMEOUT) as resp:
+        resp.raise_for_status()
+        chunks, total = [], 0
+        async for chunk in resp.content.iter_chunked(65536):
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"File exceeds {max_bytes // 1024} KB limit")
+            chunks.append(chunk)
+        return b"".join(chunks), resp.headers.get("Content-Type", ""), resp.get_encoding()
+
+def rewrite_css(css_text: str, css_url: str, base_url: str):
+    assets, imports = set(), set()
+    for m in re.finditer(r"@import\s+(?:url\()?['\"]?([^'\")\s;]+)['\"]?\)?", css_text, flags=re.IGNORECASE):
+        u = normalize_url(m.group(1), css_url or base_url)
+        if u and not is_data_url(u):
+            imports.add(u)
+
+    def repl(m):
+        orig = m.group(1).strip(" '\"")
+        if is_data_url(orig):
+            return f"url('{orig}')"
+        abs_u = normalize_url(orig, css_url or base_url)
+        if not abs_u:
+            return f"url('{orig}')"
+        assets.add(abs_u)
+        return f"url('{abs_u}')"
+
+    return re.sub(r"url\(([^)]+)\)", repl, css_text, flags=re.IGNORECASE), assets, imports
+
+async def process_url(url: str, workdir: str, progress_cb=None):
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; DevanshExtractor/1.0)"}
+    folders = [
+        "html", "css", "js",
+        "assets/images", "assets/media", "assets/fonts", "assets/icons", "assets/svg", "assets/other",
+        "metadata", "extra"
+    ]
+    for sub in folders:
+        os.makedirs(os.path.join(workdir, sub), exist_ok=True)
+
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    parsed = urlparse(url)
+    base_url = f"{parsed.scheme}://{parsed.netloc}"
+    base_domain = parsed.netloc
+    downloaded = {}
+    manifest = {
+        "owner": OWNER_NAME,
+        "source_url": url,
+        "extracted_at_utc": datetime.now(timezone.utc).isoformat(),
+        "pages": [], "css": [], "js": [], "assets": [], "metadata": [], "extra": []
+    }
+
+    async with aiohttp.ClientSession() as session:
+        if progress_cb:
+            await progress_cb("Fetching HTML...", 0.05)
+
+        raw_html, _, enc = await fetch_capped(session, url, headers)
+        html_text = raw_html.decode(enc or "utf-8", errors="ignore")
+        async with aiofiles.open(os.path.join(workdir, "html", "index_original.html"), "w", encoding="utf-8") as f:
+            await f.write(html_text)
+
+        soup = BeautifulSoup(html_text, "html.parser")
+        css_queue, js_urls, page_urls = [], [], []
+        asset_urls = set()
+
+        for link in soup.find_all("link", href=True):
+            rel = " ".join(link.get("rel", [])).lower()
+            abs_u = normalize_url(link["href"], base_url)
+            if not abs_u or is_data_url(abs_u):
+                continue
+            if "stylesheet" in rel:
+                css_queue.append((link, abs_u))
+            elif "icon" in rel or "manifest" in rel:
+                asset_urls.add(abs_u)
+
+        for sc in soup.find_all("script", src=True):
+            abs_u = normalize_url(sc["src"], base_url)
+            if abs_u and not is_data_url(abs_u):
+                js_urls.append((sc, abs_u))
+
+        for tag_name, attr in [
+            ("img", "src"), ("img", "data-src"), ("img", "data-bg"),
+            ("source", "src"), ("video", "src"), ("video", "poster"),
+            ("audio", "src"), ("iframe", "src"), ("embed", "src"), ("object", "data")
+        ]:
+            for t in soup.find_all(tag_name):
+                abs_u = normalize_url(t.get(attr), base_url)
+                if abs_u and not is_data_url(abs_u):
+                    asset_urls.add(abs_u)
+
+        for t in soup.find_all(attrs={"srcset": True}):
+            for part in t["srcset"].split(","):
+                abs_u = normalize_url(part.strip().split(" ")[0], base_url)
+                if abs_u and not is_data_url(abs_u):
+                    asset_urls.add(abs_u)
+
+        for t in soup.find_all(style=True):
+            _, u_set, _ = rewrite_css(t["style"], base_url, base_url)
+            asset_urls.update(u_set)
+
+        for a in soup.find_all("a", href=True):
+            abs_u = normalize_url(a["href"], base_url)
+            if abs_u and is_same_domain(abs_u, base_domain) and abs_u not in page_urls and abs_u != url:
+                page_urls.append(abs_u)
+                if len(page_urls) >= MAX_EXTRA_PAGES:
+                    break
+
+        for name, m_url in [("robots.txt", urljoin(base_url, "/robots.txt")), ("sitemap.xml", urljoin(base_url, "/sitemap.xml"))]:
+            try:
+                b, _, _ = await fetch_capped(session, m_url, headers, max_bytes=2 * 1024 * 1024)
+                rel = f"metadata/{name}"
+                async with aiofiles.open(os.path.join(workdir, rel), "wb") as f:
+                    await f.write(b)
+                manifest["metadata"].append(rel)
+            except Exception:
+                pass
+
+        json_ld = [s.string.strip() for s in soup.find_all("script", type="application/ld+json") if s.string and s.string.strip()]
+        if json_ld:
+            rel = "metadata/json_ld.json"
+            async with aiofiles.open(os.path.join(workdir, rel), "w", encoding="utf-8") as f:
+                await f.write(json.dumps(json_ld, indent=2, ensure_ascii=False))
+            manifest["metadata"].append(rel)
+
+        seen_css, css_idx = set(), 0
+        while css_queue:
+            link_tag, css_url = css_queue.pop(0)
+            if css_url in seen_css:
+                continue
+            seen_css.add(css_url)
+            css_idx += 1
+            if progress_cb:
+                await progress_cb(f"CSS #{css_idx}...", 0.25)
+            try:
+                b, _, e = await fetch_capped(session, css_url, headers)
+                rewritten, found_assets, imports = rewrite_css(b.decode(e or "utf-8", errors="ignore"), css_url, base_url)
+                asset_urls.update(found_assets)
+                for imp in imports:
+                    if imp not in seen_css:
+                        css_queue.append((None, imp))
+                fname = f"style_{css_idx}_{safe_filename(os.path.basename(urlparse(css_url).path) or 'sheet.css')}"
+                if not fname.endswith(".css"):
+                    fname += ".css"
+                rel = f"css/{fname}"
+                async with aiofiles.open(os.path.join(workdir, rel), "w", encoding="utf-8") as f:
+                    await f.write(rewritten)
+                manifest["css"].append(rel)
+                if link_tag is not None:
+                    link_tag["href"] = f"../{rel}"
+                try:
+                    mb, _, _ = await fetch_capped(session, css_url + ".map", headers, max_bytes=3 * 1024 * 1024)
+                    map_rel = f"extra/{safe_filename(fname)}.map"
+                    async with aiofiles.open(os.path.join(workdir, map_rel), "wb") as f:
+                        await f.write(mb)
+                    manifest["extra"].append(map_rel)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        for idx, (sc, js_url) in enumerate(js_urls, start=1):
+            if progress_cb:
+                await progress_cb(f"JS {idx}/{len(js_urls)}...", 0.45)
+            try:
+                b, _, _ = await fetch_capped(session, js_url, headers)
+                fname = f"script_{idx}_{safe_filename(os.path.basename(urlparse(js_url).path) or 'bundle.js')}"
+                if not fname.endswith(".js"):
+                    fname += ".js"
+                rel = f"js/{fname}"
+                async with aiofiles.open(os.path.join(workdir, rel), "wb") as f:
+                    await f.write(b)
+                manifest["js"].append(rel)
+                sc["src"] = f"../{rel}"
+                try:
+                    mb, _, _ = await fetch_capped(session, js_url + ".map", headers, max_bytes=3 * 1024 * 1024)
+                    map_rel = f"extra/{safe_filename(fname)}.map"
+                    async with aiofiles.open(os.path.join(workdir, map_rel), "wb") as f:
+                        await f.write(mb)
+                    manifest["extra"].append(map_rel)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        asset_list = list(asset_urls)
+        for i, a_url in enumerate(asset_list, start=1):
+            if progress_cb and i % 5 == 0:
+                await progress_cb(f"Assets {i}/{len(asset_list)}...", 0.5 + 0.35 * (i / max(1, len(asset_list))))
+            try:
+                b, ctype, _ = await fetch_capped(session, a_url, headers)
+                folder = classify_asset_folder(a_url, ctype)
+                base_n = safe_filename(os.path.basename(urlparse(a_url).path) or "asset.bin")
+                rel = f"{folder}/{i}_{base_n}"
+                async with aiofiles.open(os.path.join(workdir, rel), "wb") as f:
+                    await f.write(b)
+                downloaded[a_url] = rel
+                manifest["assets"].append(rel)
+            except Exception:
+                pass
+
+        for tag in soup.find_all(src=True):
+            abs_u = normalize_url(tag["src"], base_url)
+            if abs_u in downloaded:
+                tag["src"] = "../" + downloaded[abs_u]
+
+        async with aiofiles.open(os.path.join(workdir, "html", "index.html"), "w", encoding="utf-8") as f:
+            await f.write(soup.prettify())
+        manifest["pages"].append("html/index.html")
+
+        for p_idx, p_url in enumerate(page_urls, start=1):
+            try:
+                pb, _, _ = await fetch_capped(session, p_url, headers, max_bytes=3 * 1024 * 1024)
+                rel = f"html/page_{p_idx}_{safe_filename(urlparse(p_url).path or 'page')}.html"
+                async with aiofiles.open(os.path.join(workdir, rel), "wb") as f:
+                    await f.write(pb)
+                manifest["pages"].append(rel)
+            except Exception:
+                pass
+
+        async with aiofiles.open(os.path.join(workdir, "metadata", "manifest.json"), "w", encoding="utf-8") as f:
+            await f.write(json.dumps(manifest, indent=2, ensure_ascii=False))
+
+        async with aiofiles.open(os.path.join(workdir, "README.txt"), "w", encoding="utf-8") as f:
+            await f.write(
+                f"Owner: {OWNER_NAME}\nURL: {url}\nPages: {len(manifest['pages'])}\n"
+                f"CSS: {len(manifest['css'])}\nJS: {len(manifest['js'])}\n"
+                f"Assets: {len(manifest['assets'])}\nMetadata: {len(manifest['metadata'])}\n"
+                f"Extra: {len(manifest['extra'])}\n"
+            )
+
+        if progress_cb:
+            await progress_cb("Creating ZIP...", 0.95)
+
+        zip_name = f"{workdir}.zip"
+        with zipfile.ZipFile(zip_name, "w", zipfile.ZIP_DEFLATED) as zf:
+            for root, _, files in os.walk(workdir):
+                for file in files:
+                    full = os.path.join(root, file)
+                    zf.write(full, os.path.relpath(full, workdir))
+        return zip_name, os.path.getsize(zip_name)
+
+flask_app = Flask(__name__)
+
+@flask_app.route("/")
+@flask_app.route("/health")
+def health():
+    return "OK", 200
+
+def run_flask():
+    flask_app.run(host="0.0.0.0", port=FLASK_PORT)
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update.effective_user.id):
+        return
+    await update.message.reply_text(
+        f"<b>{html.escape(OWNER_NAME)} Extractor Ready.</b> Koi bhi URL bhejo.",
+        parse_mode=ParseMode.HTML
+    )
+
+async def blocksite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update.effective_user.id) or not context.args:
+        return
+    pattern = context.args[0]
+    reason = " ".join(context.args[1:]) or "Blocked by owner"
+    conn = get_db()
+    conn.execute("INSERT OR REPLACE INTO blocked_sites (url_pattern, reason) VALUES (?, ?)", (pattern, reason))
+    conn.commit()
+    conn.close()
+    await update.message.reply_text(f"Blocked: <code>{html.escape(pattern)}</code>", parse_mode=ParseMode.HTML)
+
+async def unblocksite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update.effective_user.id) or not context.args:
+        return
+    conn = get_db()
+    conn.execute("DELETE FROM blocked_sites WHERE url_pattern = ?", (context.args[0],))
+    conn.commit()
+    conn.close()
+    await update.message.reply_text("Unblocked.")
+
+async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if not msg or not msg.text or msg.text.startswith("/") or not is_owner(update.effective_user.id):
+        return
+    m = re.search(r'https?://[^\s]+|www\.[^\s]+', msg.text.strip())
+    if not m:
+        return
+    url = m.group(0)
+    if not url.startswith("http"):
+        url = "https://" + url
+
+    blocked, reason = await is_site_blocked(url)
+    if blocked:
+        await msg.reply_text(f"Blocked: {html.escape(reason or '')}", parse_mode=ParseMode.HTML)
+        return
+
+    pending = context.bot_data.setdefault("pending_urls", {})
+    token = uuid.uuid4().hex[:12]
+    pending[token] = url
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Extract Now", callback_data=f"ext_{token}"),
+        InlineKeyboardButton("Cancel", callback_data="cancel")
+    ]])
+    await msg.reply_text(f"URL: <code>{html.escape(url)}</code>", parse_mode=ParseMode.HTML, reply_markup=kb)
+
+async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not is_owner(query.from_user.id):
+        return
+    if query.data == "cancel":
+        await query.edit_message_text("Cancelled.")
+        return
+    if not query.data.startswith("ext_"):
+        return
+    url = context.bot_data.get("pending_urls", {}).get(query.data[4:])
+    if not url:
+        await query.edit_message_text("Expired.")
+        return
+
+    async with extraction_semaphore:
+        workdir = f"website_{safe_filename(urlparse(url).netloc)}_{int(time.time())}"
+        zip_path = None
+
+        async def progress(status, frac):
+            try:
+                await query.edit_message_text(
+                    f"<b>Extracting...</b>\n{html.escape(status)}\n<code>{progress_bar(frac)}</code> {int(frac*100)}%",
+                    parse_mode=ParseMode.HTML
+                )
+            except Exception:
+                pass
+
+        try:
+            await context.bot.send_chat_action(chat_id=query.message.chat_id, action=ChatAction.TYPING)
+            zip_path, size = await process_url(url, workdir, progress)
+            conn = get_db()
+            conn.execute("INSERT INTO owner_logs (user_id, url, size_bytes) VALUES (?, ?, ?)", (query.from_user.id, url, size))
+            conn.commit()
+            conn.close()
+
+            if size > MAX_ZIP_SIZE_BYTES:
+                await query.edit_message_text("ZIP 45 MB se bada hai.")
+                return
+
+            await context.bot.send_chat_action(chat_id=query.message.chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+            with open(zip_path, "rb") as f:
+                await query.message.reply_document(
+                    document=f,
+                    filename=os.path.basename(zip_path),
+                    caption=f"{OWNER_NAME} | {url}"
+                )
+        except Exception as e:
+            logger.error(f"Extraction failed for {url}: {e}")
+            await query.edit_message_text(f"Failed: <code>{html.escape(str(e)[:200])}</code>", parse_mode=ParseMode.HTML)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+            if zip_path and os.path.exists(zip_path):
+                try:
+                    os.remove(zip_path)
+                except Exception:
+                    pass
+
+def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable set karo.")
+    threading.Thread(target=run_flask, daemon=True).start()
+    app_bot = Application.builder().token(BOT_TOKEN).build()
+    app_bot.add_handler(CommandHandler("start", start))
+    app_bot.add_handler(CommandHandler("blocksite", blocksite_cmd))
+    app_bot.add_handler(CommandHandler("unblocksite", unblocksite_cmd))
+    app_bot.add_handler(CallbackQueryHandler(callback_router))
+    app_bot.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
+    app_bot.run_polling()
+
+if __name__ == "__main__":
+    main()
