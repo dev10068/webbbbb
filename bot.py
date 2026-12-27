@@ -15,10 +15,13 @@ import logging
 import json
 import threading
 import ipaddress
+import base64
+import mimetypes
 from datetime import datetime, timezone
 from urllib.parse import urlparse, urljoin, urldefrag
 from bs4 import BeautifulSoup
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument
+from telegram.error import RetryAfter
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, filters,
     CallbackQueryHandler, ContextTypes
@@ -28,7 +31,6 @@ from flask import Flask
 
 # ==================== CONFIG ====================
 OWNER_NAME = "Devansh"
-OWNER_IDS = [8917593178]  # sirf /blocksite aur /unblocksite ke liye
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 
 MAX_ZIP_SIZE_BYTES = 45 * 1024 * 1024
@@ -59,19 +61,10 @@ def init_db():
         size_bytes INTEGER,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS blocked_sites (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        url_pattern TEXT UNIQUE,
-        reason TEXT,
-        added_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )""")
     conn.commit()
     conn.close()
 
 init_db()
-
-def is_owner(uid: int) -> bool:
-    return uid in OWNER_IDS
 
 def safe_filename(s: str) -> str:
     return re.sub(r'[^A-Za-z0-9._-]', '_', s)[:140] or "file"
@@ -119,15 +112,6 @@ def progress_bar(frac: float, length: int = 10) -> str:
     frac = max(0.0, min(1.0, frac))
     return "█" * int(frac * length) + "░" * (length - int(frac * length))
 
-async def is_site_blocked(url: str):
-    conn = get_db()
-    rows = conn.execute("SELECT url_pattern, reason FROM blocked_sites").fetchall()
-    conn.close()
-    for pattern, reason in rows:
-        if pattern.lower() in url.lower():
-            return True, reason
-    return False, None
-
 class SafeConnector(aiohttp.TCPConnector):
     """Private/internal addresses ko block karta hai."""
     async def _resolve_host(self, *args, **kwargs):
@@ -167,6 +151,41 @@ def rewrite_css(css_text: str, css_url: str, base_url: str):
 
     return re.sub(r"url\(([^)]+)\)", repl, css_text, flags=re.IGNORECASE), assets, imports
 
+def make_offline_page(soup, workdir, downloaded, js_sources):
+    """Ek akeli HTML file jisme CSS aur images andar hi hoti hain."""
+    def data_uri(rel):
+        mime = mimetypes.guess_type(rel)[0] or "application/octet-stream"
+        with open(os.path.join(workdir, rel), "rb") as f:
+            return f"data:{mime};base64,{base64.b64encode(f.read()).decode()}"
+
+    def inline_css(text):
+        for a_url, rel in downloaded.items():
+            text = text.replace(f"url('{a_url}')", f"url('{data_uri(rel)}')")
+        return text
+
+    page = BeautifulSoup(str(soup), "html.parser")
+    for link in page.find_all("link", href=True):
+        if link["href"].startswith("../css/"):
+            with open(os.path.join(workdir, link["href"][3:]), encoding="utf-8") as f:
+                style = page.new_tag("style")
+                style.string = inline_css(f.read())
+            if link.get("media"):
+                style["media"] = link["media"]
+            link.replace_with(style)
+    for tag in page.find_all(src=True):
+        if tag["src"].startswith("../js/"):
+            tag["src"] = js_sources.get(tag["src"][3:], tag["src"])
+        elif tag["src"].startswith("../assets/"):
+            tag["src"] = data_uri(tag["src"][3:])
+            tag.attrs.pop("srcset", None)
+    if not page.find("meta", charset=True) and page.head:
+        page.head.insert(0, page.new_tag("meta", charset="utf-8"))
+    else:
+        for meta in page.find_all("meta", charset=True):
+            meta["charset"] = "utf-8"
+    with open(os.path.join(workdir, "page.html"), "w", encoding="utf-8") as f:
+        f.write(str(page))
+
 async def process_url(url: str, workdir: str, progress_cb=None):
     headers = {"User-Agent": "Mozilla/5.0 (compatible; DevanshExtractor/1.0)"}
     folders = [
@@ -179,10 +198,15 @@ async def process_url(url: str, workdir: str, progress_cb=None):
 
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
+    # share/short links: redirect ke baad wala asli URL use karo
+    async with aiohttp.ClientSession(connector=SafeConnector()) as s:
+        async with s.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT)) as r:
+            url = str(r.url)
     parsed = urlparse(url)
     base_url = f"{parsed.scheme}://{parsed.netloc}"
     base_domain = parsed.netloc
     downloaded = {}
+    js_sources = {}
     manifest = {
         "owner": OWNER_NAME,
         "source_url": url,
@@ -311,6 +335,7 @@ async def process_url(url: str, workdir: str, progress_cb=None):
                     await f.write(b)
                 manifest["js"].append(rel)
                 sc["src"] = f"../{rel}"
+                js_sources[rel] = js_url
                 try:
                     mb, _, _ = await fetch_capped(session, js_url + ".map", headers, max_bytes=3 * 1024 * 1024)
                     map_rel = f"extra/{safe_filename(fname)}.map"
@@ -334,6 +359,8 @@ async def process_url(url: str, workdir: str, progress_cb=None):
                     break
                 folder = classify_asset_folder(a_url, ctype)
                 base_n = safe_filename(os.path.basename(urlparse(a_url).path) or "asset.bin")
+                if not os.path.splitext(base_n)[1]:
+                    base_n += mimetypes.guess_extension(ctype.split(";")[0].strip()) or ".txt"
                 rel = f"{folder}/{i}_{base_n}"
                 async with aiofiles.open(os.path.join(workdir, rel), "wb") as f:
                     await f.write(b)
@@ -346,6 +373,12 @@ async def process_url(url: str, workdir: str, progress_cb=None):
             abs_u = normalize_url(tag["src"], url)
             if abs_u in downloaded:
                 tag["src"] = "../" + downloaded[abs_u]
+
+        # relative links ko poora URL banao
+        for a in soup.find_all("a", href=True):
+            if not a["href"].startswith("#"):
+                a["href"] = normalize_url(a["href"], url) or a["href"]
+        make_offline_page(soup, workdir, downloaded, js_sources)
 
         async with aiofiles.open(os.path.join(workdir, "html", "index.html"), "w", encoding="utf-8") as f:
             await f.write(soup.prettify())
@@ -399,26 +432,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode=ParseMode.HTML
     )
 
-async def blocksite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update.effective_user.id) or not context.args:
-        return
-    pattern = context.args[0]
-    reason = " ".join(context.args[1:]) or "Blocked by owner"
-    conn = get_db()
-    conn.execute("INSERT OR REPLACE INTO blocked_sites (url_pattern, reason) VALUES (?, ?)", (pattern, reason))
-    conn.commit()
-    conn.close()
-    await update.message.reply_text(f"Blocked: <code>{html.escape(pattern)}</code>", parse_mode=ParseMode.HTML)
-
-async def unblocksite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update.effective_user.id) or not context.args:
-        return
-    conn = get_db()
-    conn.execute("DELETE FROM blocked_sites WHERE url_pattern = ?", (context.args[0],))
-    conn.commit()
-    conn.close()
-    await update.message.reply_text("Unblocked.")
-
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg or not msg.text or msg.text.startswith("/"):
@@ -430,11 +443,6 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not url.startswith("http"):
         url = "https://" + url
 
-    blocked, reason = await is_site_blocked(url)
-    if blocked:
-        await msg.reply_text(f"Blocked: {html.escape(reason or '')}", parse_mode=ParseMode.HTML)
-        return
-
     pending = context.bot_data.setdefault("pending_urls", {})
     token = uuid.uuid4().hex[:12]
     pending[token] = url
@@ -444,11 +452,95 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]])
     await msg.reply_text(f"URL: <code>{html.escape(url)}</code>", parse_mode=ParseMode.HTML, reply_markup=kb)
 
+# ==================== CHAT MEIN FILES ====================
+ZIP_KEEP_SECONDS = 30 * 60
+FILES_PER_CLICK = 100
+cleanup_tasks = set()
+
+def chat_files(zip_path):
+    with zipfile.ZipFile(zip_path) as zf:
+        # Telegram khali file accept nahi karta; .map files kisi kaam ki nahi
+        names = [i.filename for i in zf.infolist() if i.file_size > 0 and not i.filename.endswith(".map")]
+    return sorted(names, key=lambda n: (n != "page.html", n))
+
+def chat_name(path):
+    # Telegram mein folder nahi hote, isliye folder ka naam file ke naam mein
+    name = path.replace("/", "_")
+    return name if os.path.splitext(name)[1] else name + ".txt"
+
+async def delete_later(zips, token):
+    await asyncio.sleep(ZIP_KEEP_SECONDS)
+    path = zips.pop(token, None)
+    if path and os.path.exists(path):
+        os.remove(path)
+
+async def send_batch(message, batch):
+    for attempt in range(5):
+        try:
+            if len(batch) == 1:
+                name, data = batch[0]
+                await message.reply_document(document=data, filename=name, write_timeout=120)
+            else:
+                await message.reply_media_group(
+                    media=[InputMediaDocument(media=data, filename=name) for name, data in batch],
+                    write_timeout=120
+                )
+            return
+        except RetryAfter as e:
+            if attempt == 4:
+                raise
+            wait = e.retry_after
+            await asyncio.sleep(getattr(wait, "total_seconds", lambda: wait)() + 1)
+
+async def send_files(message, context, token, start_at):
+    zip_path = context.bot_data.get("zips", {}).get(token)
+    if not zip_path or not os.path.exists(zip_path):
+        await message.reply_text("Files expire ho gayi. URL dobara bhejo.")
+        return
+    busy = context.bot_data.setdefault("busy", set())
+    if token in busy:
+        return
+    busy.add(token)
+    try:
+        names = chat_files(zip_path)
+        chunk = names[start_at:start_at + FILES_PER_CLICK]
+        batch, size = [], 0
+        with zipfile.ZipFile(zip_path) as zf:
+            for name in chunk:
+                data = zf.read(name)
+                if batch and (len(batch) == 10 or size + len(data) > 40 * 1024 * 1024):
+                    await send_batch(message, batch)
+                    await asyncio.sleep(3)
+                    batch, size = [], 0
+                batch.append((chat_name(name), data))
+                size += len(data)
+        if batch:
+            await send_batch(message, batch)
+        next_at = start_at + len(chunk)
+        if next_at < len(names):
+            await message.reply_text(
+                f"{next_at}/{len(names)} files bhej di.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("Aur bhejo", callback_data=f"more_{token}_{next_at}")
+                ]])
+            )
+        else:
+            await message.reply_text(f"Saari {len(names)} files aa gayi. Website dekhne ke liye page.html ko Chrome mein kholo.")
+    except Exception as e:
+        logger.error(f"Sending files failed: {e}")
+        await message.reply_text(f"Files bhejne mein error: {str(e)[:150]}")
+    finally:
+        busy.discard(token)
+
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     if query.data == "cancel":
         await query.edit_message_text("Cancelled.")
+        return
+    if query.data.startswith("more_"):
+        _, token, start_at = query.data.split("_")
+        await send_files(query.message, context, token, int(start_at))
         return
     if not query.data.startswith("ext_"):
         return
@@ -457,10 +549,12 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("Expired.")
         return
 
+    token = query.data[4:]
     await query.edit_message_text("Queue mein hai...")
     async with extraction_semaphore:
         workdir = f"website_{safe_filename(urlparse(url).netloc)}_{uuid.uuid4().hex[:8]}"
         zip_path = None
+        keep_zip = False
 
         async def progress(status, frac):
             try:
@@ -479,29 +573,28 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             conn.commit()
             conn.close()
 
-            if size > MAX_ZIP_SIZE_BYTES:
-                await query.edit_message_text("ZIP 45 MB se bada hai.")
-                return
-
-            await context.bot.send_chat_action(chat_id=query.message.chat_id, action=ChatAction.UPLOAD_DOCUMENT)
-            with open(zip_path, "rb") as f:
-                await query.message.reply_document(
-                    document=f,
-                    filename=os.path.basename(zip_path),
-                    caption=f"{OWNER_NAME} | {url}"[:1024],
-                    write_timeout=120
-                )
+            token = query.data[4:]
+            zips = context.bot_data.setdefault("zips", {})
+            zips[token] = zip_path
+            keep_zip = True
+            task = asyncio.create_task(delete_later(zips, token))
+            cleanup_tasks.add(task)
+            task.add_done_callback(cleanup_tasks.discard)
+            await query.edit_message_text(f"Extract ho gaya, files bhej raha hoon...\n{url}")
         except Exception as e:
             logger.error(f"Extraction failed for {url}: {e}")
             await query.edit_message_text(f"Failed: <code>{html.escape(str(e)[:200])}</code>", parse_mode=ParseMode.HTML)
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
             zip_file = f"{workdir}.zip"
-            if os.path.exists(zip_file):
+            if not keep_zip and os.path.exists(zip_file):
                 try:
                     os.remove(zip_file)
                 except Exception:
                     pass
+
+    if token in context.bot_data.get("zips", {}):
+        await send_files(query.message, context, token, 0)
 
 def main():
     if not BOT_TOKEN:
@@ -509,8 +602,6 @@ def main():
     threading.Thread(target=run_flask, daemon=True).start()
     app_bot = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app_bot.add_handler(CommandHandler("start", start))
-    app_bot.add_handler(CommandHandler("blocksite", blocksite_cmd))
-    app_bot.add_handler(CommandHandler("unblocksite", unblocksite_cmd))
     app_bot.add_handler(CallbackQueryHandler(callback_router))
     app_bot.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
     app_bot.run_polling()
